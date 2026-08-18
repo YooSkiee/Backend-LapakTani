@@ -46,8 +46,8 @@ Route::middleware('auth:sanctum')->group(function () {
     
     // Manajemen Produk Petani (Diperbaiki ke folder Api)
     Route::post('/products', [ProductController::class, 'store']); 
-    Route::delete('/products/{id}', [ProductController::class, 'destroy']);
-    Route::post('/products/{id}', [ProductController::class, 'update']); // Sudah ditambah garis miring
+    Route::delete('/products/{id}', [ProductController::class, 'deleteProduct']); 
+    Route::post('/products/{id}', [ProductController::class, 'updateProduct']); 
     
     // Rute Etalase (Sekarang pakai ProductController yang di dalam folder Api)
     Route::get('/farmer/products', [ProductController::class, 'farmerProducts']);

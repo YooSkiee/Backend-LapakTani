@@ -9,7 +9,7 @@ class Product extends Model
 {
     protected $fillable = [
         'farmer_id', 'category_id', 'name', 'slug', 
-        'description', 'price', 'stock', 'image'
+        'description', 'price', 'stock', 'image', 'unit'
     ];
 
     // Relasi (Inverse): Produk ini milik petani siapa?

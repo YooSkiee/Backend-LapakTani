@@ -9,9 +9,9 @@ return new class extends Migration
     public function up()
     {
         Schema::table('users', function (Blueprint $table) {
-            // Menambahkan kolom nomor HP dan Alamat (boleh kosong awalnya)
-            $table->string('phone')->nullable()->after('email');
-            $table->text('address')->nullable()->after('phone');
+            
+            //$table->string('phone')->nullable()->after('email');
+            //$table->text('address')->nullable()->after('phone');
         });
     }
 
