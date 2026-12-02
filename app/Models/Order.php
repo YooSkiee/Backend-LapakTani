@@ -9,8 +9,33 @@ class Order extends Model
 {
     use HasFactory;
 
-    // 👇 Tambahkan baris ini untuk mengizinkan Laravel mengisi tabel
-    protected $fillable = ['user_id', 'total_price', 'status', 'payment_method', 'payment_provider'];
+    protected $fillable = [
+        'user_id',
+        'total_price',
+        'status',
+        'payment_method',
+        'payment_provider',
+        'shipping_courier',
+        'shipping_cost',
+        'shipping_discount',
+        'promo_discount',
+        'promo_percent',
+        'promo_label',
+        'service_fee',
+        'delivery_proof',
+        'delivery_note',
+        'received_at',
+    ];
+
+    protected $casts = [
+        'shipping_cost'     => 'integer',
+        'shipping_discount' => 'integer',
+        'promo_discount'    => 'integer',
+        'promo_percent'     => 'float',
+        'service_fee'       => 'integer',
+        'total_price'       => 'integer',
+        'received_at'       => 'datetime',
+    ];
 
     // Relasi: Satu pesanan punya banyak item
     public function items()
@@ -22,5 +47,10 @@ class Order extends Model
     public function user()
     {
         return $this->belongsTo(User::class);
+    }
+
+    public function dispute()
+    {
+        return $this->hasOne(\App\Models\Dispute::class, 'order_id');
     }
 }

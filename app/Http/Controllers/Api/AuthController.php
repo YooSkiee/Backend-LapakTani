@@ -6,7 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Hash;
-use Illuminate\Validation\ValidationException;
+use Illuminate\Support\Facades\Storage;
 
 class AuthController extends Controller
 {
@@ -84,6 +84,7 @@ class AuthController extends Controller
             'message' => 'Logout berhasil'
         ], 200);
     }
+
     // Mengambil data profil user saat ini
     public function getProfile()
     {
@@ -93,26 +94,38 @@ class AuthController extends Controller
         ]);
     }
 
-    // Menyimpan perubahan profil
+    // Menyimpan perubahan profil & foto avatar
     public function updateProfile(Request $request)
     {
         $user = auth()->user();
-        
+
         $request->validate([
-            'name' => 'required|string|max:255',
-            'phone' => 'nullable|string|max:20',
-            'address' => 'nullable|string'
+            'name'    => 'required|string|max:255',
+            'phone'   => 'required|string|max:20',
+            'address' => 'required|string',
+            'avatar'  => 'nullable|image|mimes:jpeg,png,jpg,webp|max:2048',
         ]);
 
-        $user->name = $request->name;
-        $user->phone = $request->phone;
-        $user->address = $request->address;
-        $user->save();
+        $dataUpdate = [
+            'name'    => $request->name,
+            'phone'   => $request->phone,
+            'address' => $request->address,
+        ];
+
+        if ($request->hasFile('avatar')) {
+            // Hapus foto lama jika ada
+            if ($user->avatar) {
+                Storage::disk('public')->delete($user->avatar);
+            }
+            $dataUpdate['avatar'] = $request->file('avatar')->store('avatars', 'public');
+        }
+
+        $user->update($dataUpdate);
 
         return response()->json([
             'success' => true,
             'message' => 'Profil berhasil diperbarui!',
-            'data' => $user
+            'data'    => $user->fresh()
         ]);
     }
 }

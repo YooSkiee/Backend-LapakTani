@@ -11,7 +11,7 @@ class User extends Authenticatable
     use HasApiTokens, HasFactory, Notifiable;
 
     protected $fillable = [
-        'name', 'email', 'password', 'role', 'phone', 'address',
+        'name', 'email', 'password', 'role', 'phone', 'address', 'avatar',
     ];
 
     protected $hidden = [
@@ -31,4 +31,9 @@ class User extends Authenticatable
     {
         return $this->hasMany(Product::class, 'farmer_id');
     }
+
+    public function shop()
+        {
+            return $this->hasOne(Shop::class);
+        }
 }

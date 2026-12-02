@@ -7,10 +7,13 @@ use Illuminate\Http\Request;
 
 class CartController extends Controller
 {
-    // Melihat isi keranjang milik user yang sedang login
+    // Melihat isi keranjang milik user yang sedang login (beserta kategori & info pembayaran toko)
     public function index()
     {
-        $carts = Cart::with('product')->where('user_id', auth()->id())->get();
+        $carts = Cart::with(['product.category', 'product.shop'])
+            ->where('user_id', auth()->id())
+            ->get();
+
         return response()->json(['success' => true, 'data' => $carts]);
     }
 
@@ -44,6 +47,24 @@ class CartController extends Controller
         }
 
         return response()->json(['success' => true, 'message' => 'Masuk keranjang!', 'data' => $cart]);
+    }
+
+    // Mengupdate jumlah (quantity) item di keranjang
+    public function update(Request $request, $id)
+    {
+        $request->validate([
+            'quantity' => 'required|integer|min:1'
+        ]);
+
+        $cart = Cart::where('user_id', auth()->id())->where('id', $id)->first();
+        
+        if ($cart) {
+            $cart->quantity = $request->quantity;
+            $cart->save();
+            return response()->json(['success' => true, 'message' => 'Jumlah berhasil diupdate', 'data' => $cart]);
+        }
+
+        return response()->json(['success' => false, 'message' => 'Item tidak ditemukan'], 404);
     }
 
     // Menghapus item dari keranjang
