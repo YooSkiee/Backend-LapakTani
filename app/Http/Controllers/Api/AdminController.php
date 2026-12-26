@@ -16,6 +16,8 @@ use App\Models\ShopWarning;
 use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 
@@ -26,6 +28,156 @@ class AdminController extends Controller
         if (auth()->user()?->role !== 'admin') {
             abort(403, 'Akses ditolak. Khusus Admin KebunKita.');
         }
+    }
+
+    private function courierApiBaseUrl(): string
+    {
+        return rtrim(
+            (string) env(
+                'COURIER_BACKEND_URL',
+                env('COURIER_API_URL', 'https://bell-worldwide-referral-informational.trycloudflare.com/api')
+            ),
+            '/'
+        );
+    }
+
+    private function courierWebhookSecret(): string
+    {
+        return (string) env('COURIER_WEBHOOK_SECRET', 'kebunkita-courier-secret-2026');
+    }
+
+    private function resolveCourierPhotoUrl(?string $raw): ?string
+    {
+        $raw = trim((string) $raw);
+        if ($raw === '') {
+            return null;
+        }
+
+        // Biarkan URL Supabase Storage apa adanya
+        if (str_contains(strtolower($raw), '/storage/v1/object/')) {
+            return $raw;
+        }
+
+        // Ambil host aktif tanpa /api di belakang
+        $baseHost = preg_replace('#/api/?$#', '', $this->courierApiBaseUrl());
+
+        // Jika URL lama mengandung /api/courier-photos/..., /courier-photos/..., atau /storage/...
+        if (preg_match('#^https?://[^/]+(?:/api)?(/(?:storage|courier-photos)/.+)$#i', $raw, $m)) {
+            $path = $m[1];
+            if (str_starts_with($path, '/courier-photos/')) {
+                return $baseHost . '/storage' . $path;
+            }
+            return $baseHost . $path;
+        }
+
+        if (str_starts_with($raw, 'http://') || str_starts_with($raw, 'https://')) {
+            return $raw;
+        }
+
+        $cleanPath = ltrim($raw, '/');
+        if (str_starts_with($cleanPath, 'storage/')) {
+            return $baseHost . '/' . $cleanPath;
+        }
+
+        return $baseHost . '/storage/' . $cleanPath;
+    }
+
+    private function normalizeCourierRow(array $c): array
+    {
+        $rawPhoto = $c['photo_url']
+            ?? $c['photo']
+            ?? $c['avatar']
+            ?? $c['profile_photo']
+            ?? $c['image']
+            ?? null;
+        $resolvedPhoto = $this->resolveCourierPhotoUrl($rawPhoto);
+
+        $c['photo_url'] = $resolvedPhoto;
+        $c['photo'] = $resolvedPhoto;
+        $c['avatar'] = $resolvedPhoto;
+
+        $status = strtolower(trim((string) ($c['verification_status'] ?? '')));
+        $c['verification_status'] = $status !== '' ? $status : 'pending';
+
+        return $c;
+    }
+
+    private function fetchCouriersFromDatabase(): array
+    {
+        return User::where('role', 'courier')
+            ->orderBy('created_at', 'desc')
+            ->get()
+            ->map(fn ($u) => $this->normalizeCourierRow($u->toArray()))
+            ->all();
+    }
+
+    private function updateCourierVerificationInDb($id, string $status, ?string $reason = null): ?array
+    {
+        $exists = DB::table('users')
+            ->where('id', $id)
+            ->where('role', 'courier')
+            ->exists();
+
+        if (! $exists) {
+            return null;
+        }
+
+        $update = ['updated_at' => now()];
+        if (Schema::hasColumn('users', 'verification_status')) {
+            $update['verification_status'] = $status;
+        }
+        if (Schema::hasColumn('users', 'rejection_reason')) {
+            $update['rejection_reason'] = $status === 'rejected' ? $reason : null;
+        }
+
+        DB::table('users')
+            ->where('id', $id)
+            ->where('role', 'courier')
+            ->update($update);
+
+        $updated = User::find($id);
+
+        return $updated ? $this->normalizeCourierRow($updated->toArray()) : null;
+    }
+
+    private function fetchCouriersFromService(): array
+    {
+        $endpoint = $this->courierApiBaseUrl() . '/admin/couriers';
+
+        try {
+            $res = Http::connectTimeout(5)
+                ->timeout(10)
+                ->acceptJson()
+                ->withHeaders(['X-Webhook-Secret' => $this->courierWebhookSecret()])
+                ->get($endpoint, [
+                    'webhook_secret' => $this->courierWebhookSecret(),
+                ]);
+
+            if ($res->successful()) {
+                $rawList = $res->json('data') ?? $res->json('couriers') ?? $res->json();
+                if (is_array($rawList) && array_is_list($rawList) && count($rawList) > 0) {
+                    return collect($rawList)
+                        ->map(fn ($c) => is_array($c) ? $this->normalizeCourierRow($c) : $c)
+                        ->all();
+                }
+
+                Log::warning('Response couriers dari service kosong, fallback ke DB', [
+                    'url' => $endpoint,
+                ]);
+            } else {
+                Log::warning('Gagal fetch couriers dari service, fallback ke DB', [
+                    'url'    => $endpoint,
+                    'status' => $res->status(),
+                    'body'   => $res->body(),
+                ]);
+            }
+        } catch (\Throwable $e) {
+            Log::error('Exception fetchCouriersFromService, fallback ke DB: ' . $e->getMessage(), [
+                'url' => $endpoint,
+            ]);
+        }
+
+        return $this->fetchCouriersFromDatabase();
     }
 
     /**
@@ -57,13 +209,13 @@ class AdminController extends Controller
         ];
     }
 
-    // 1. Dashboard Utama: Statistik, Toko, Moderasi Produk, Laporan Keuangan, Sengketa, Pencairan & Pengawasan Rating
+    // 1. Dashboard Utama: Statistik, Toko, Mitra Kurir, Moderasi Produk, Laporan Keuangan, Sengketa & Pencairan
     public function dashboard()
     {
         $this->checkAdmin();
 
         $shops = Shop::with('user')
-            ->orderByRaw("FIELD(status, 'pending', 'suspended', 'approved', 'rejected')")
+            ->orderByRaw("CASE status WHEN 'pending' THEN 1 WHEN 'suspended' THEN 2 WHEN 'approved' THEN 3 WHEN 'rejected' THEN 4 ELSE 5 END")
             ->orderBy('created_at', 'desc')
             ->get();
 
@@ -73,17 +225,52 @@ class AdminController extends Controller
             ->orderBy('created_at', 'desc')
             ->get();
 
+        // Gabungkan akun ber-role 'petani' yang belum memiliki record di tabel shops agar semua toko tampil utuh
+        $virtualShops = $users
+            ->filter(fn($u) => $u->role === 'petani' && !$shopsByUserId->has($u->id))
+            ->map(function ($u) {
+                return [
+                    'id'               => "user-{$u->id}",
+                    'user_id'          => $u->id,
+                    'shop_name'        => $u->name ?: 'Toko Mitra KebunKita',
+                    'description'      => null,
+                    'address'          => $u->address ?: '-',
+                    'phone'            => $u->phone ?: '-',
+                    'logo'             => $u->avatar,
+                    'farm_image'       => null,
+                    'status'           => 'approved',
+                    'rejection_reason' => null,
+                    'created_at'       => $u->created_at,
+                    'updated_at'       => $u->updated_at,
+                    'is_virtual'       => true,
+                    'user'             => [
+                        'id'     => $u->id,
+                        'name'   => $u->name,
+                        'email'  => $u->email,
+                        'phone'  => $u->phone,
+                        'avatar' => $u->avatar,
+                        'role'   => $u->role,
+                    ],
+                ];
+            })
+            ->values();
+
+        $allShops = $shops->toBase()->concat($virtualShops)->values();
+
+        // Ambil daftar mitra kurir dari KebunKita Kurir Backend (otomatis fallback ke tabel users jika tunnel offline)
+        $couriers = collect($this->fetchCouriersFromService());
+
         $products = Product::with(['category', 'farmer.shop', 'shop'])
             ->orderBy('created_at', 'desc')
             ->get();
 
         $disputes = Dispute::with(['buyer', 'order.items.product.shop', 'order.items.product.farmer.shop'])
-            ->orderByRaw("FIELD(status, 'open', 'resolved_refund', 'resolved_seller')")
+            ->orderByRaw("CASE status WHEN 'open' THEN 1 WHEN 'resolved_refund' THEN 2 WHEN 'resolved_seller' THEN 3 ELSE 4 END")
             ->orderBy('created_at', 'desc')
             ->get();
 
         $payouts = Payout::with(['user', 'shop'])
-            ->orderByRaw("FIELD(status, 'pending', 'approved', 'rejected')")
+            ->orderByRaw("CASE status WHEN 'pending' THEN 1 WHEN 'approved' THEN 2 WHEN 'rejected' THEN 3 ELSE 4 END")
             ->orderBy('created_at', 'desc')
             ->get();
 
@@ -170,7 +357,6 @@ class AdminController extends Controller
             $fee = ($gross * $commissionRate) / 100;
             $invoiceCode = 'INV-KK-' . str_pad($order->id, 4, '0', STR_PAD_LEFT);
 
-            // Ambil semua nama toko asli yang bertransaksi di pesanan ini
             $resolvedShops = $order->items
                 ->map(fn($item) => $this->resolveProductShop($item->product, $shopsByUserId))
                 ->filter(fn($s) => !empty($s['shop_name']))
@@ -249,9 +435,11 @@ class AdminController extends Controller
             'success' => true,
             'stats' => [
                 'total_users'             => $users->count(),
-                'active_shops'            => $shops->where('status', 'approved')->count(),
-                'pending_shops'           => $shops->where('status', 'pending')->count(),
-                'suspended_shops'         => $shops->where('status', 'suspended')->count(),
+                'active_shops'            => $allShops->where('status', 'approved')->count(),
+                'pending_shops'           => $allShops->where('status', 'pending')->count(),
+                'suspended_shops'         => $allShops->where('status', 'suspended')->count(),
+                'pending_couriers'        => $couriers->where('verification_status', 'pending')->count(),
+                'verified_couriers'       => $couriers->where('verification_status', 'approved')->count(),
                 'active_warnings'         => $shopWarnings->where('is_resolved', false)->count(),
                 'total_products'          => $products->count(),
                 'total_orders'            => Order::count(),
@@ -269,7 +457,8 @@ class AdminController extends Controller
                 'pending_payouts'         => $payouts->where('status', 'pending')->count(),
                 'total_paid_out'          => (float) $payouts->where('status', 'approved')->sum('amount'),
             ],
-            'shops'             => $shops,
+            'shops'             => $allShops,
+            'couriers'          => $couriers->values(),
             'users'             => $users,
             'products'          => $products,
             'disputes'          => $disputes,
@@ -279,6 +468,118 @@ class AdminController extends Controller
             'shop_warnings'     => $shopWarnings,
             'product_health'    => $productHealth,
         ]);
+    }
+
+    // 1b. Daftar Mitra Kurir untuk Admin KebunKita
+    public function couriers()
+    {
+        $this->checkAdmin();
+
+        return response()->json([
+            'success' => true,
+            'data'    => $this->fetchCouriersFromService(),
+        ]);
+    }
+
+    // 1c. Verifikasi / Setujui Mitra Kurir oleh Admin KebunKita
+    public function approveCourier($id)
+    {
+        $this->checkAdmin();
+
+        try {
+            $res = Http::connectTimeout(5)
+                ->timeout(10)
+                ->acceptJson()
+                ->withHeaders(['X-Webhook-Secret' => $this->courierWebhookSecret()])
+                ->post($this->courierApiBaseUrl() . "/admin/couriers/{$id}/verify", [
+                    'webhook_secret' => $this->courierWebhookSecret(),
+                    'status'         => 'approved',
+                ]);
+
+            if ($res->successful()) {
+                return response()->json([
+                    'success' => true,
+                    'message' => $res->json('message') ?? 'Mitra kurir berhasil diverifikasi!',
+                    'data'    => $res->json('data'),
+                ]);
+            }
+
+            if (! $res->serverError() && $res->status() !== 404) {
+                return response()->json([
+                    'success' => false,
+                    'message' => $res->json('message') ?? 'Gagal memverifikasi mitra kurir.',
+                ], $res->status());
+            }
+        } catch (\Throwable $e) {
+            Log::warning('Fallback DB approveCourier: ' . $e->getMessage());
+        }
+
+        $fallback = $this->updateCourierVerificationInDb($id, 'approved');
+        if ($fallback) {
+            return response()->json([
+                'success' => true,
+                'message' => 'Mitra kurir berhasil diverifikasi!',
+                'data'    => $fallback,
+            ]);
+        }
+
+        return response()->json([
+            'success' => false,
+            'message' => 'Mitra kurir tidak ditemukan atau gagal terhubung ke server kurir.',
+        ], 404);
+    }
+
+    // 1d. Tolak / Cabut Verifikasi Mitra Kurir oleh Admin KebunKita
+    public function rejectCourier(Request $request, $id)
+    {
+        $this->checkAdmin();
+
+        $request->validate([
+            'rejection_reason' => 'required|string|max:255',
+        ]);
+
+        try {
+            $res = Http::connectTimeout(5)
+                ->timeout(10)
+                ->acceptJson()
+                ->withHeaders(['X-Webhook-Secret' => $this->courierWebhookSecret()])
+                ->post($this->courierApiBaseUrl() . "/admin/couriers/{$id}/verify", [
+                    'webhook_secret'   => $this->courierWebhookSecret(),
+                    'status'           => 'rejected',
+                    'rejection_reason' => $request->rejection_reason,
+                ]);
+
+            if ($res->successful()) {
+                return response()->json([
+                    'success' => true,
+                    'message' => $res->json('message') ?? 'Pengajuan mitra kurir ditolak.',
+                    'data'    => $res->json('data'),
+                ]);
+            }
+
+            if (! $res->serverError() && $res->status() !== 404) {
+                return response()->json([
+                    'success' => false,
+                    'message' => $res->json('message') ?? 'Gagal menolak pengajuan kurir.',
+                ], $res->status());
+            }
+        } catch (\Throwable $e) {
+            Log::warning('Fallback DB rejectCourier: ' . $e->getMessage());
+        }
+
+        $fallback = $this->updateCourierVerificationInDb($id, 'rejected', $request->rejection_reason);
+        if ($fallback) {
+            return response()->json([
+                'success' => true,
+                'message' => 'Pengajuan mitra kurir ditolak.',
+                'data'    => $fallback,
+            ]);
+        }
+
+        return response()->json([
+            'success' => false,
+            'message' => 'Mitra kurir tidak ditemukan atau gagal terhubung ke server kurir.',
+        ], 404);
     }
 
     // 2. Verifikasi Seller: Setujui / Aktifkan Kembali Toko
@@ -348,6 +649,136 @@ class AdminController extends Controller
         ]);
     }
 
+    // 3b. Hapus Toko oleh Admin beserta Alasannya
+    public function deleteShop(Request $request, $id)
+    {
+        $this->checkAdmin();
+
+        $request->validate([
+            'deletion_reason' => 'required|string|max:500',
+        ]);
+
+        try {
+            $reason = trim($request->deletion_reason);
+            $shop = null;
+            $owner = null;
+            $shopName = '';
+
+            if (str_starts_with((string) $id, 'user-')) {
+                $userId = (int) str_replace('user-', '', (string) $id);
+                $owner = User::findOrFail($userId);
+                $shop = Shop::where('user_id', $userId)->first();
+                $shopName = $shop?->shop_name ?: $owner->name;
+            } else {
+                $shop = Shop::with('user')->findOrFail($id);
+                $owner = $shop->user ?: ($shop->user_id ? User::find($shop->user_id) : null);
+                $shopName = $shop->shop_name;
+            }
+
+            DB::transaction(function () use ($shop, $owner) {
+                $hasShopId = Schema::hasColumn('products', 'shop_id');
+                $hasFarmerId = Schema::hasColumn('products', 'farmer_id');
+                $hasUserId = Schema::hasColumn('products', 'user_id');
+
+                $productsQuery = Product::query();
+                $productsQuery->where(function ($q) use ($shop, $owner, $hasShopId, $hasFarmerId, $hasUserId) {
+                    if ($shop && $hasShopId) {
+                        $q->orWhere('shop_id', $shop->id);
+                    }
+                    if ($owner && $hasFarmerId) {
+                        $q->orWhere('farmer_id', $owner->id);
+                    }
+                    if ($owner && $hasUserId) {
+                        $q->orWhere('user_id', $owner->id);
+                    }
+                });
+
+                $sellerProducts = $productsQuery->get();
+                foreach ($sellerProducts as $prod) {
+                    if ($prod->image) {
+                        try {
+                            Storage::disk('s3')->delete($prod->image);
+                        } catch (\Throwable $e) {
+                        }
+                    }
+                    try {
+                        $prod->delete();
+                    } catch (\Throwable $e) {
+                        if (Schema::hasColumn('products', 'stock')) {
+                            $prod->update(['stock' => 0]);
+                        }
+                    }
+                }
+
+                if ($shop) {
+                    if (Schema::hasTable('payouts') && Schema::hasColumn('payouts', 'shop_id')) {
+                        DB::table('payouts')->where('shop_id', $shop->id)->update(['shop_id' => null]);
+                    }
+                    if (Schema::hasTable('shop_warnings') && Schema::hasColumn('shop_warnings', 'shop_id')) {
+                        DB::table('shop_warnings')->where('shop_id', $shop->id)->delete();
+                    }
+
+                    if ($shop->logo) {
+                        try {
+                            Storage::disk('s3')->delete($shop->logo);
+                        } catch (\Throwable $e) {
+                        }
+                    }
+                    if ($shop->farm_image) {
+                        try {
+                            Storage::disk('s3')->delete($shop->farm_image);
+                        } catch (\Throwable $e) {
+                        }
+                    }
+                    $shop->delete();
+                }
+
+                if ($owner && $owner->role === 'petani') {
+                    $owner->update(['role' => 'pembeli']);
+                }
+            });
+
+            if ($owner) {
+                $notifTitle = 'Toko Dihapus oleh Admin';
+                $notifMessage = "Toko \"{$shopName}\" telah dihapus oleh Admin KebunKita. Alasan: {$reason}";
+
+                try {
+                    AppNotification::send(
+                        $owner->id,
+                        $notifTitle,
+                        $notifMessage,
+                        'shop',
+                        '/open-shop'
+                    );
+                } catch (\Throwable $e) {
+                }
+
+                try {
+                    if (class_exists(Message::class) && Schema::hasTable('messages')) {
+                        $msgCol = Schema::hasColumn('messages', 'message') ? 'message' : 'content';
+                        Message::create([
+                            'sender_id'   => auth()->id(),
+                            'receiver_id' => $owner->id,
+                            $msgCol       => "⚠️ [PEMBERITAHUAN PENGHAPUSAN TOKO]\n\n{$notifMessage}",
+                            'is_read'     => false,
+                        ]);
+                    }
+                } catch (\Throwable $e) {
+                }
+            }
+
+            return response()->json([
+                'success' => true,
+                'message' => "Toko \"{$shopName}\" berhasil dihapus dan notifikasi alasan telah dikirim ke pemilik toko.",
+            ]);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Gagal menghapus toko: ' . $e->getMessage(),
+            ], 500);
+        }
+    }
+
     // 4. Moderasi Konten: Hapus Produk yang Melanggar
     public function deleteProduct($id)
     {
@@ -358,7 +789,7 @@ class AdminController extends Controller
         $productName = $product->name;
 
         if ($product->image) {
-            Storage::disk('public')->delete($product->image);
+            Storage::disk('s3')->delete($product->image);
         }
         $product->delete();
 
@@ -502,7 +933,7 @@ class AdminController extends Controller
 
         $proofPath = null;
         if ($request->hasFile('transfer_proof')) {
-            $proofPath = $request->file('transfer_proof')->store('payouts', 'public');
+            $proofPath = $request->file('transfer_proof')->store('payouts', 's3');
         }
 
         $payout->update([
@@ -585,7 +1016,6 @@ class AdminController extends Controller
             'admin_note'  => $request->admin_note,
         ]);
 
-        // Jika toko sebelumnya diblokir karena peringatan ini, pulihkan statusnya ke approved
         if ($warning->shop && $warning->shop->status === 'suspended') {
             $warning->shop->update([
                 'status'           => 'approved',
@@ -613,7 +1043,7 @@ class AdminController extends Controller
         ]);
     }
 
-    // 10. Info Akun Admin & Daftar Peringatan Aktif untuk Seller (dipanggil dari halaman Seller / Chat)
+    // 10. Info Akun Admin & Daftar Peringatan Aktif untuk Seller
     public function sellerGovernanceStatus()
     {
         $userId = auth()->id();

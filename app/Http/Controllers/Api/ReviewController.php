@@ -102,10 +102,10 @@ class ReviewController extends Controller
         $storedPaths = [];
         if ($request->hasFile('images')) {
             foreach ($request->file('images') as $file) {
-                $storedPaths[] = $file->store('reviews', 'public');
+                $storedPaths[] = $file->store('reviews', 's3');
             }
         } elseif ($request->hasFile('image')) {
-            $storedPaths[] = $request->file('image')->store('reviews', 'public');
+            $storedPaths[] = $request->file('image')->store('reviews', 's3');
         }
 
         $payload = [

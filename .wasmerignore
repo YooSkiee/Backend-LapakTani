@@ -1,0 +1,10 @@
+.git
+node_modules
+storage/logs/*.log
+storage/framework/cache/*
+storage/framework/sessions/*
+storage/framework/views/*
+storage/app/public/*
+tests
+*.zip
+*.sql

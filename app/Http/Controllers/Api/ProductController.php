@@ -11,10 +11,15 @@ use Illuminate\Support\Str;
 
 class ProductController extends Controller
 {
-    // 👇 FUNGSI UNTUK HALAMAN UTAMA (Semua orang bisa lihat) 👇
     public function index()
     {
         $products = Product::with(['category', 'farmer.shop', 'shop'])
+            ->whereDoesntHave('shop', function ($q) {
+                $q->whereIn('status', ['pending', 'rejected', 'suspended']);
+            })
+            ->whereDoesntHave('farmer.shop', function ($q) {
+                $q->whereIn('status', ['pending', 'rejected', 'suspended']);
+            })
             ->orderBy('created_at', 'desc')
             ->get();
 
@@ -29,7 +34,6 @@ class ProductController extends Controller
             return response()->json(['success' => false, 'message' => 'Produk tidak ditemukan'], 404);
         }
 
-        // Fallback: jika produk lama shop_id-nya masih null, ambil shop dari pemilik produk
         if (!$product->shop && $product->farmer?->shop) {
             $product->setRelation('shop', $product->farmer->shop);
         }
@@ -37,11 +41,6 @@ class ProductController extends Controller
         return response()->json(['success' => true, 'data' => $product]);
     }
 
-    // ====================================================================
-    // FITUR MANAJEMEN ETALASE PENJUAL (Khusus yang Login)
-    // ====================================================================
-
-    // 1. Menampilkan daftar produk milik penjual yang login
     public function farmerProducts()
     {
         $products = Product::with(['category', 'shop'])
@@ -52,9 +51,19 @@ class ProductController extends Controller
         return response()->json(['success' => true, 'data' => $products]);
     }
 
-    // 2. Mesin untuk Menambah Produk Baru (Maksimal 4 Foto)
     public function storeProduct(Request $request)
     {
+        $shop = Shop::where('user_id', auth()->id())->first();
+
+        if (!$shop || $shop->status !== 'approved') {
+            return response()->json([
+                'success' => false,
+                'message' => $shop?->status === 'rejected'
+                    ? 'Pengajuan toko Anda ditolak Admin. Silakan perbaiki data toko terlebih dahulu.'
+                    : 'Toko Anda masih menunggu verifikasi Admin sebelum dapat menayangkan produk.'
+            ], 403);
+        }
+
         $request->validate([
             'name' => 'required|string|max:255',
             'price' => 'required|numeric|min:0',
@@ -71,14 +80,11 @@ class ProductController extends Controller
 
         if ($request->hasFile('images')) {
             foreach ($request->file('images') as $file) {
-                $uploadedPaths[] = $file->store('products', 'public');
+                $uploadedPaths[] = $file->store('products', 's3');
             }
         } elseif ($request->hasFile('image')) {
-            $uploadedPaths[] = $request->file('image')->store('products', 'public');
+            $uploadedPaths[] = $request->file('image')->store('products', 's3');
         }
-
-        // Ambil data toko milik penjual yang sedang login (jika sudah punya toko)
-        $shop = Shop::where('user_id', auth()->id())->first();
 
         $product = Product::create([
             'name' => $request->name,
@@ -88,7 +94,7 @@ class ProductController extends Controller
             'image' => $uploadedPaths[0] ?? null,
             'images' => !empty($uploadedPaths) ? $uploadedPaths : null,
             'farmer_id' => auth()->id(),
-            'shop_id' => $shop?->id,
+            'shop_id' => $shop->id,
             'category_id' => $request->category_id,
             'unit' => $request->unit,
             'stock' => $request->stock ?? 10,
@@ -101,7 +107,6 @@ class ProductController extends Controller
         ]);
     }
 
-    // 3. Mesin untuk Mengedit Produk (Mendukung Pertahankan Foto Lama + Tambah Foto Baru maks. 4)
     public function updateProduct(Request $request, $id)
     {
         $product = Product::where('id', $id)->where('farmer_id', auth()->id())->first();
@@ -143,17 +148,15 @@ class ProductController extends Controller
             ? $product->images
             : ($product->image ? [$product->image] : []);
 
-        // Jika frontend mengirim existing_images / images[] (multi-foto)
         if ($request->has('existing_images') || $request->hasFile('images')) {
             $keptImages = $request->input('existing_images', []);
             if (!is_array($keptImages)) {
                 $keptImages = [];
             }
 
-            // Hapus file foto lama yang dibuang oleh penjual
             foreach ($oldImages as $oldPath) {
                 if (!in_array($oldPath, $keptImages)) {
-                    Storage::disk('public')->delete($oldPath);
+                    Storage::disk('s3')->delete($oldPath);
                 }
             }
 
@@ -162,7 +165,7 @@ class ProductController extends Controller
             if ($request->hasFile('images')) {
                 foreach ($request->file('images') as $file) {
                     if (count($finalImages) < 4) {
-                        $finalImages[] = $file->store('products', 'public');
+                        $finalImages[] = $file->store('products', 's3');
                     }
                 }
             }
@@ -170,11 +173,10 @@ class ProductController extends Controller
             $dataUpdate['image'] = $finalImages[0] ?? null;
             $dataUpdate['images'] = !empty($finalImages) ? $finalImages : null;
         } elseif ($request->hasFile('image')) {
-            // Fallback jika frontend lama mengirim single 'image'
             foreach ($oldImages as $oldPath) {
-                Storage::disk('public')->delete($oldPath);
+                Storage::disk('s3')->delete($oldPath);
             }
-            $newPath = $request->file('image')->store('products', 'public');
+            $newPath = $request->file('image')->store('products', 's3');
             $dataUpdate['image'] = $newPath;
             $dataUpdate['images'] = [$newPath];
         }
@@ -188,7 +190,6 @@ class ProductController extends Controller
         ]);
     }
 
-    // 4. Mesin untuk Menghapus Produk (Bersihkan semua file foto)
     public function deleteProduct($id)
     {
         $product = Product::where('id', $id)->where('farmer_id', auth()->id())->first();
@@ -203,7 +204,7 @@ class ProductController extends Controller
 
         foreach (array_unique($allImages) as $path) {
             if ($path) {
-                Storage::disk('public')->delete($path);
+                Storage::disk('s3')->delete($path);
             }
         }
 

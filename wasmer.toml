@@ -1,6 +1,6 @@
 [package]
 name = "yooskiee/lapaktani-backend"
-version = "0.1.3"
+version = "0.1.46"
 description = "Backend API KebunKita / LapakTani"
 
 [dependencies]

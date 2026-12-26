@@ -36,7 +36,7 @@ class DisputeController extends Controller
 
         $imagePath = null;
         if ($request->hasFile('evidence_image')) {
-            $imagePath = $request->file('evidence_image')->store('disputes', 'public');
+            $imagePath = $request->file('evidence_image')->store('disputes', 's3');
         }
 
         $dispute = Dispute::create([

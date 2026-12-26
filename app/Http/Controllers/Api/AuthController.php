@@ -16,17 +16,21 @@ class AuthController extends Controller
     public function register(Request $request)
     {
         $request->validate([
-            'name' => 'required|string|max:255',
-            'email' => 'required|string|email|max:255|unique:users',
+            'name'     => 'required|string|max:255',
+            'email'    => 'required|string|email|max:255|unique:users',
             'password' => 'required|string|min:6',
-            'role' => 'required|in:petani,pembeli'
+            'role'     => 'required|in:petani,pembeli',
+            'address'  => 'nullable|string',
+            'phone'    => 'nullable|string|max:20',
         ]);
 
         $user = User::create([
-            'name' => $request->name,
-            'email' => $request->email,
+            'name'     => $request->name,
+            'email'    => $request->email,
             'password' => Hash::make($request->password),
-            'role' => $request->role,
+            'role'     => $request->role,
+            'phone'    => $request->phone,
+            'address'  => $request->address,
         ]);
 
         // Buat token Sanctum untuk user ini
@@ -34,7 +38,9 @@ class AuthController extends Controller
 
         return response()->json([
             'success' => true,
-            'message' => 'Register berhasil',
+            'message' => $user->role === 'petani'
+                ? 'Pendaftaran akun penjual berhasil! Silakan login dan lengkapi profil tokomu.'
+                : 'Register berhasil',
             'data'    => $user,
             'token'   => $token
         ], 201);
@@ -46,7 +52,7 @@ class AuthController extends Controller
     public function login(Request $request)
     {
         $request->validate([
-            'email' => 'required|email',
+            'email'    => 'required|email',
             'password' => 'required'
         ]);
 
@@ -76,7 +82,6 @@ class AuthController extends Controller
      */
     public function logout(Request $request)
     {
-        // Hapus token yang sedang digunakan
         $request->user()->currentAccessToken()->delete();
 
         return response()->json([
@@ -113,11 +118,10 @@ class AuthController extends Controller
         ];
 
         if ($request->hasFile('avatar')) {
-            // Hapus foto lama jika ada
             if ($user->avatar) {
-                Storage::disk('public')->delete($user->avatar);
+                Storage::disk('s3')->delete($user->avatar);
             }
-            $dataUpdate['avatar'] = $request->file('avatar')->store('avatars', 'public');
+            $dataUpdate['avatar'] = $request->file('avatar')->store('avatars', 's3');
         }
 
         $user->update($dataUpdate);

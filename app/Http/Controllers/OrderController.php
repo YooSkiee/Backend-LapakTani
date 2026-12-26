@@ -6,33 +6,155 @@ use App\Models\AppNotification;
 use App\Models\Cart;
 use App\Models\Order;
 use App\Models\OrderItem;
+use App\Models\User;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
 use Midtrans\Config;
 use Midtrans\Snap;
 
 class OrderController extends Controller
 {
+    private function courierApiBaseUrl(): string
+    {
+        return rtrim(
+            (string) env(
+                'COURIER_BACKEND_URL',
+                env('COURIER_API_URL', 'https://bell-worldwide-referral-informational.trycloudflare.com/api')
+            ),
+            '/'
+        );
+    }
+
+    private function courierWebhookSecret(): string
+    {
+        return (string) env('COURIER_WEBHOOK_SECRET', 'kebunkita-courier-secret-2026');
+    }
+
+    private function resolveDeliveryProofUrl(?string $raw): ?string
+    {
+        $raw = trim((string) $raw);
+        if ($raw === '') {
+            return null;
+        }
+
+        $baseHost = preg_replace('#/api/?$#', '', $this->courierApiBaseUrl());
+
+        // Jika URL berasal dari backend kurir (trycloudflare lama/aktif atau localhost:8000)
+        if (preg_match('#^https?://[^/]+(?:/api)?(/(?:storage|courier-photos|delivery-proofs|proofs)/.+)$#i', $raw, $m)) {
+            $path = $m[1];
+            if (!str_starts_with($path, '/storage/')) {
+                return $baseHost . '/storage' . $path;
+            }
+            return $baseHost . $path;
+        }
+
+        if (str_starts_with($raw, 'http://') || str_starts_with($raw, 'https://')) {
+            return $raw;
+        }
+
+        $cleanPath = ltrim($raw, '/');
+        if (
+            str_starts_with($cleanPath, 'delivery-proofs/') ||
+            str_starts_with($cleanPath, 'courier-photos/') ||
+            str_starts_with($cleanPath, 'proofs/')
+        ) {
+            return $baseHost . '/storage/' . $cleanPath;
+        }
+
+        return $raw;
+    }
+
+    private function hydrateOrdersDeliveryProof($orders)
+    {
+        // Ambil daftar tugas dari backend kurir jika ada order selesai yang belum memiliki delivery_proof
+        $missingProofIds = $orders
+            ->filter(fn($o) => $o->status === 'selesai' && empty($o->delivery_proof) && !empty($o->courier_id))
+            ->pluck('id')
+            ->map(fn($id) => (string) $id)
+            ->all();
+
+        $remoteDeliveriesByExtId = [];
+        if (!empty($missingProofIds)) {
+            $secret = $this->courierWebhookSecret();
+            $baseUrl = $this->courierApiBaseUrl();
+            foreach ([$baseUrl . '/admin/deliveries', $baseUrl . '/deliveries'] as $url) {
+                try {
+                    $res = Http::connectTimeout(5)
+                        ->timeout(10)
+                        ->acceptJson()
+                        ->withHeaders(['X-Webhook-Secret' => $secret])
+                        ->get($url, ['webhook_secret' => $secret]);
+
+                    if ($res->successful()) {
+                        $list = $res->json('data') ?? $res->json('deliveries') ?? $res->json();
+                        if (is_array($list)) {
+                            foreach ($list as $d) {
+                                if (!is_array($d)) continue;
+                                $extId = (string) ($d['external_order_id'] ?? '');
+                                if ($extId !== '') {
+                                    $remoteDeliveriesByExtId[$extId] = $d;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                } catch (\Throwable $e) {
+                }
+            }
+        }
+
+        return $orders->map(function ($order) use ($remoteDeliveriesByExtId) {
+            $extId = (string) $order->id;
+            if (empty($order->delivery_proof) && isset($remoteDeliveriesByExtId[$extId])) {
+                $remote = $remoteDeliveriesByExtId[$extId];
+                $remotePhoto = $remote['proof_photo_url']
+                    ?? $remote['proof_photo']
+                    ?? $remote['delivery_proof']
+                    ?? $remote['proof_image']
+                    ?? $remote['photo_url']
+                    ?? null;
+
+                if ($remotePhoto) {
+                    $resolved = $this->resolveDeliveryProofUrl($remotePhoto);
+                    $order->delivery_proof = $resolved;
+                    if (empty($order->delivery_note) && !empty($remote['delivery_note'])) {
+                        $order->delivery_note = $remote['delivery_note'];
+                    }
+                    try {
+                        $order->update([
+                            'delivery_proof' => $resolved,
+                            'delivery_note'  => $order->delivery_note,
+                        ]);
+                    } catch (\Throwable $e) {
+                    }
+                }
+            } elseif (!empty($order->delivery_proof)) {
+                $order->delivery_proof = $this->resolveDeliveryProofUrl($order->delivery_proof);
+            }
+
+            return $order;
+        });
+    }
+
     public function index()
     {
-        $orders = Order::with(['items.product.shop', 'items.product.farmer.shop'])
+        $orders = Order::with(['items.product.shop', 'items.product.farmer.shop', 'courier:id,name,phone,avatar'])
             ->where('user_id', auth()->id())
             ->orderBy('created_at', 'desc')
             ->get();
 
         return response()->json([
             'success' => true,
-            'data'    => $orders,
+            'data'    => $this->hydrateOrdersDeliveryProof($orders),
         ]);
     }
 
-    /**
-     * Susun katalog voucher pembeli (sistem dual-slot ala Shopee):
-     * - Maksimal 1 Voucher Gratis Ongkir (dipilih salah satu jika memenuhi >1 syarat)
-     * - Maksimal 1 Voucher Potongan Harga Produk (bisa digabung bersamaan dengan Gratis Ongkir)
-     */
     private function calculateBuyerPromoDiscount(
         int $userId,
         int $subtotal,
@@ -51,7 +173,6 @@ class OrderController extends Controller
 
         $allVouchers = [];
 
-        // 1. Voucher Pengguna Baru Gratis Ongkir
         $isNewUserEligible = ($completedCount === 0);
         $allVouchers[] = [
             'code'              => 'NEW_USER_FREE_SHIPPING',
@@ -69,7 +190,6 @@ class OrderController extends Controller
                 : 'Voucher khusus pengguna baru pada transaksi pertama.',
         ];
 
-        // 2. Voucher Diskon 3% Min. Belanja Rp 100.000
         $minSpend100k = 100000;
         $isMin100kEligible = ($subtotal >= $minSpend100k);
         $shortfall100k = max(0, $minSpend100k - $subtotal);
@@ -90,7 +210,6 @@ class OrderController extends Controller
                 : 'Belanja Rp ' . number_format($shortfall100k, 0, ',', '.') . ' lagi untuk memakai voucher ini.',
         ];
 
-        // 3. Voucher Gratis Ongkir Min. Belanja Rp 150.000
         $minSpend150k = 150000;
         $isMin150kEligible = ($subtotal >= $minSpend150k);
         $shortfall150k = max(0, $minSpend150k - $subtotal);
@@ -122,7 +241,6 @@ class OrderController extends Controller
             fn($v) => $v['type'] === 'product_discount'
         ));
 
-        // Pilih maksimal 1 voucher Gratis Ongkir
         $activeShippingVoucher = null;
         if (!empty($eligibleShippingVouchers)) {
             if ($selectedShippingVoucherCode === 'NONE') {
@@ -140,7 +258,6 @@ class OrderController extends Controller
             }
         }
 
-        // Pilih maksimal 1 voucher Potongan Harga Produk (bisa dipakai bersamaan)
         $activeDiscountVoucher = null;
         if (!empty($eligibleDiscountVouchers)) {
             if ($selectedDiscountVoucherCode === 'NONE') {
@@ -355,7 +472,6 @@ class OrderController extends Controller
             if (str_contains($provLower, 'shopeepay')) {
                 return ['shopeepay', 'other_qris'];
             }
-            // DANA / OVO lewat QRIS (fallback ke gopay/shopeepay jika other_qris belum aktif di sandbox)
             return ['other_qris', 'gopay', 'shopeepay'];
         }
 
@@ -363,7 +479,6 @@ class OrderController extends Controller
             'BRI'     => ['bri_va'],
             'BCA'     => ['bca_va'],
             'Mandiri' => ['echannel'],
-            // BSI VA sering belum aktif di Midtrans Sandbox, fallback ke bank VA aktif
             'BSI'     => ['bsi_va', 'permata_va', 'bni_va'],
         ];
 
@@ -634,7 +749,7 @@ class OrderController extends Controller
     {
         $sellerId = auth()->id();
 
-        $orders = Order::with(['items.product', 'user', 'dispute'])
+        $orders = Order::with(['items.product', 'user', 'dispute', 'courier:id,name,phone,avatar'])
             ->whereHas('items.product', function ($query) use ($sellerId) {
                 $query->where('farmer_id', $sellerId);
             })
@@ -643,7 +758,404 @@ class OrderController extends Controller
 
         return response()->json([
             'success' => true,
-            'data'    => $orders,
+            'data'    => $this->hydrateOrdersDeliveryProof($orders),
+        ]);
+    }
+
+    /**
+     * Ambil daftar user_id kurir yang sedang aktif mengantar pesanan (status = 'dikirim')
+     */
+    private function getBusyCourierUserIds(?int $excludeOrderId = null): array
+    {
+        if (! Schema::hasColumn('orders', 'courier_id')) {
+            return [];
+        }
+
+        $query = Order::where('status', 'dikirim')
+            ->whereNotNull('courier_id');
+
+        if ($excludeOrderId) {
+            $query->where('id', '!=', $excludeOrderId);
+        }
+
+        return $query->pluck('courier_id')
+            ->map(fn($id) => (int) $id)
+            ->unique()
+            ->values()
+            ->all();
+    }
+
+    /**
+     * Sinkronisasi & pengambilan daftar kurir terverifikasi dari KebunKita Kurir Backend
+     */
+    private function syncAndFetchVerifiedCouriers(?int $excludeOrderId = null): ?array
+    {
+        $secret = $this->courierWebhookSecret();
+        $baseUrl = $this->courierApiBaseUrl();
+        $busyUserIds = $this->getBusyCourierUserIds($excludeOrderId);
+
+        $endpoints = [
+            $baseUrl . '/couriers/verified',
+            $baseUrl . '/admin/couriers',
+        ];
+
+        foreach ($endpoints as $url) {
+            try {
+                $res = Http::connectTimeout(10)
+                    ->timeout(25)
+                    ->acceptJson()
+                    ->withHeaders(['X-Webhook-Secret' => $secret])
+                    ->get($url, ['webhook_secret' => $secret]);
+
+                if (! $res->successful()) {
+                    continue;
+                }
+
+                $rawList = $res->json('data') ?? $res->json('couriers') ?? $res->json();
+                if (! is_array($rawList)) {
+                    continue;
+                }
+
+                $approvedOnly = collect($rawList)->filter(function ($c) {
+                    if (! is_array($c)) {
+                        return false;
+                    }
+                    $status = $c['verification_status'] ?? 'approved';
+                    return $status === 'approved';
+                });
+
+                return $approvedOnly->map(function ($c) use ($busyUserIds) {
+                    $email = trim((string) ($c['email'] ?? ''));
+                    if ($email === '') {
+                        $email = 'kurir-' . ($c['id'] ?? Str::random(6)) . '@kebunkita.local';
+                    }
+
+                    $webUser = User::where('email', $email)->first();
+                    if (! $webUser) {
+                        $payload = [
+                            'name'     => $c['name'] ?? 'Mitra Kurir KebunKita',
+                            'email'    => $email,
+                            'password' => Hash::make(Str::random(24)),
+                        ];
+                        if (Schema::hasColumn('users', 'role')) {
+                            $payload['role'] = 'courier';
+                        }
+                        if (Schema::hasColumn('users', 'phone') && ! empty($c['phone'])) {
+                            $payload['phone'] = $c['phone'];
+                        }
+                        $webUser = User::create($payload);
+                    } else {
+                        $updates = [];
+                        if (! empty($c['name']) && $webUser->name !== $c['name']) {
+                            $updates['name'] = $c['name'];
+                        }
+                        if (Schema::hasColumn('users', 'phone') && ! empty($c['phone']) && $webUser->phone !== $c['phone']) {
+                            $updates['phone'] = $c['phone'];
+                        }
+                        if (Schema::hasColumn('users', 'role') && ! in_array($webUser->role, ['kurir', 'courier'])) {
+                            $updates['role'] = 'courier';
+                        }
+                        if (! empty($updates)) {
+                            $webUser->update($updates);
+                        }
+                    }
+
+                    $isBusy = in_array((int) $webUser->id, $busyUserIds, true)
+                        || (bool) ($c['is_busy'] ?? false)
+                        || (($c['duty_status'] ?? '') === 'busy');
+
+                    return [
+                        'id'                  => $webUser->id,
+                        'user_id'             => $webUser->id,
+                        'courier_id'          => $c['id'] ?? $webUser->id,
+                        'service_courier_id'  => $c['id'] ?? null,
+                        'name'                => $c['name'] ?? $webUser->name,
+                        'email'               => $email,
+                        'phone'               => $c['phone'] ?? ($webUser->phone ?? '-'),
+                        'vehicle_type'        => $c['vehicle_type'] ?? 'Motor Box Tanaman',
+                        'plate_number'        => $c['plate_number'] ?? '-',
+                        'is_online'           => ! $isBusy,
+                        'is_busy'             => $isBusy,
+                        'availability_status' => $isBusy ? 'busy' : 'available',
+                        'status_label'        => $isBusy ? 'Sedang Bertugas' : 'Online',
+                        'verification_status' => 'approved',
+                        'avatar'              => $c['photo_url'] ?? $webUser->avatar ?? null,
+                    ];
+                })->values()->all();
+            } catch (\Throwable $e) {
+                Log::warning('Gagal mengambil kurir dari ' . $url . ': ' . $e->getMessage());
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Daftar kurir yang SUDAH DIVERIFIKASI Admin KebunKita beserta status sibuknya
+     */
+    public function availableCouriers(Request $request)
+    {
+        $excludeOrderId = $request->filled('order_id') ? (int) $request->query('order_id') : null;
+        $synced = $this->syncAndFetchVerifiedCouriers($excludeOrderId);
+
+        if (is_array($synced)) {
+            return response()->json([
+                'success' => true,
+                'data'    => $synced,
+            ]);
+        }
+
+        $busyUserIds = $this->getBusyCourierUserIds($excludeOrderId);
+
+        $couriers = User::whereIn('role', ['kurir', 'courier'])
+            ->select('id', 'name', 'email', 'phone', 'avatar')
+            ->orderBy('name', 'asc')
+            ->get()
+            ->map(function ($u) use ($busyUserIds) {
+                $isBusy = in_array((int) $u->id, $busyUserIds, true);
+                return [
+                    'id'                  => $u->id,
+                    'user_id'             => $u->id,
+                    'courier_id'          => $u->id,
+                    'name'                => $u->name,
+                    'email'               => $u->email,
+                    'phone'               => $u->phone ?? '-',
+                    'vehicle_type'        => 'Motor Box Tanaman',
+                    'plate_number'        => '-',
+                    'is_online'           => ! $isBusy,
+                    'is_busy'             => $isBusy,
+                    'availability_status' => $isBusy ? 'busy' : 'available',
+                    'status_label'        => $isBusy ? 'Sedang Bertugas' : 'Online',
+                    'avatar'              => $u->avatar,
+                ];
+            });
+
+        return response()->json([
+            'success' => true,
+            'data'    => $couriers,
+        ]);
+    }
+
+    /**
+     * Seller memilih kurir terverifikasi & meneruskan pesanan ke aplikasi mobile Kurir
+     */
+    public function assignCourier(Request $request, $id)
+    {
+        $request->validate([
+            'courier_id'    => 'required',
+            'courier_email' => 'nullable|email',
+        ]);
+
+        $sellerId = auth()->id();
+        $requestedId = $request->input('courier_id');
+        $requestedEmail = trim((string) $request->input('courier_email', ''));
+
+        $syncedList = $this->syncAndFetchVerifiedCouriers((int) $id) ?? [];
+
+        $courier = null;
+
+        if ($requestedEmail !== '') {
+            $courier = User::where('email', $requestedEmail)->first();
+        }
+
+        if (! $courier && ! empty($syncedList)) {
+            $matched = collect($syncedList)->first(function ($item) use ($requestedId) {
+                return (string) ($item['id'] ?? '') === (string) $requestedId
+                    || (string) ($item['service_courier_id'] ?? '') === (string) $requestedId;
+            });
+
+            if ($matched && ! empty($matched['email'])) {
+                $courier = User::where('email', $matched['email'])->first();
+            }
+        }
+
+        if (! $courier && is_numeric($requestedId)) {
+            $courier = User::where('id', (int) $requestedId)
+                ->whereIn('role', ['kurir', 'courier'])
+                ->first();
+        }
+
+        if (! $courier) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Akun kurir tidak valid atau belum diverifikasi Admin KebunKita.',
+            ], 422);
+        }
+
+        $activeOtherOrder = Order::where('courier_id', $courier->id)
+            ->where('status', 'dikirim')
+            ->where('id', '!=', (int) $id)
+            ->first();
+
+        if ($activeOtherOrder) {
+            $activeInv = 'INV-KK-' . str_pad($activeOtherOrder->id, 4, '0', STR_PAD_LEFT);
+            return response()->json([
+                'success' => false,
+                'message' => "Kurir {$courier->name} sedang bertugas mengantar pesanan {$activeInv}. Tunggu hingga selesai mengantar sebelum menugaskannya kembali.",
+            ], 422);
+        }
+
+        $order = Order::with(['items.product.shop', 'items.product.farmer.shop', 'user'])
+            ->where('id', $id)
+            ->whereHas('items.product', function ($query) use ($sellerId) {
+                $query->where('farmer_id', $sellerId);
+            })
+            ->first();
+
+        if (!$order) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Pesanan tidak ditemukan atau bukan milik tokomu.',
+            ], 404);
+        }
+
+        $invoiceCode = 'INV-KK-' . str_pad($order->id, 4, '0', STR_PAD_LEFT);
+        $buyerName = $order->user?->name ?? 'Pembeli';
+
+        $sellerUser = auth()->user();
+        $firstProduct = $order->items->first()?->product;
+        $shop = $firstProduct?->shop ?? ($firstProduct?->farmer?->shop ?? ($sellerUser->shop ?? null));
+
+        $itemsSummary = $order->items
+            ->map(fn($item) => "{$item->quantity}x " . ($item->product?->name ?? 'Tanaman Hias'))
+            ->implode(', ');
+
+        $isCod = ($order->payment_method === 'tunai');
+
+        try {
+            $webhookRes = Http::connectTimeout(10)
+                ->timeout(25)
+                ->acceptJson()
+                ->withHeaders([
+                    'X-Webhook-Secret' => $this->courierWebhookSecret(),
+                ])
+                ->post($this->courierApiBaseUrl() . '/webhooks/from-web', [
+                    'webhook_secret'    => $this->courierWebhookSecret(),
+                    'external_order_id' => (string) $order->id,
+                    'courier_email'     => $courier->email,
+                    'shop_name'         => $shop?->shop_name ?? $sellerUser->name ?? 'Kebun Seller KebunKita',
+                    'pickup_address'    => $shop?->address ?? $sellerUser->address ?? 'Alamat Kebun Penjual',
+                    'pickup_phone'      => $shop?->phone ?? $sellerUser->phone ?? '-',
+                    'pickup_lat'        => $shop?->latitude ?? $sellerUser->latitude ?? null,
+                    'pickup_lng'        => $shop?->longitude ?? $sellerUser->longitude ?? null,
+                    'customer_name'     => $buyerName,
+                    'dropoff_address'   => $order->user?->address ?? 'Alamat Pembeli',
+                    'customer_phone'    => $order->user?->phone ?? '-',
+                    'dropoff_lat'       => $order->user?->latitude ?? null,
+                    'dropoff_lng'       => $order->user?->longitude ?? null,
+                    'items_summary'     => $itemsSummary ?: 'Paket Tanaman KebunKita',
+                    'handling_note'     => $isCod
+                        ? 'Tagih pembayaran tunai (COD) saat serah terima tanaman.'
+                        : 'Pesanan sudah lunas (Non-Tunai). Pastikan pot/tanaman tetap tegak.',
+                    'payment_method'    => $isCod ? 'cod' : 'transfer',
+                    'cod_amount'        => $isCod ? (float) $order->total_price : 0,
+                    'shipping_fee'      => (float) ($order->shipping_cost ?: 15000),
+                ]);
+
+            if ($webhookRes->status() === 422 || $webhookRes->status() === 404) {
+                return response()->json([
+                    'success' => false,
+                    'message' => $webhookRes->json('message') ?? 'Kurir belum diverifikasi Admin atau sedang bertugas.',
+                ], 422);
+            }
+        } catch (\Throwable $e) {
+            Log::error('Webhook assignCourier gagal: ' . $e->getMessage());
+        }
+
+        $order->update([
+            'courier_id'          => $courier->id,
+            'courier_assigned_at' => now(),
+            'status'              => 'dikirim',
+        ]);
+
+        AppNotification::send(
+            $courier->id,
+            "Tugas Pengantaran Baru ({$invoiceCode})",
+            "Kamu ditugaskan mengantar pesanan {$invoiceCode} ke {$buyerName}.",
+            'order',
+            '/courier/orders'
+        );
+
+        if ($order->user_id) {
+            AppNotification::send(
+                $order->user_id,
+                "Pesanan {$invoiceCode} Sedang Diantar Kurir",
+                "Pesananmu telah diserahkan ke kurir {$courier->name}" . ($courier->phone ? " ({$courier->phone})" : '') . ".",
+                'order',
+                '/my-orders'
+            );
+        }
+
+        return response()->json([
+            'success' => true,
+            'message' => "Pesanan {$invoiceCode} berhasil diteruskan ke kurir {$courier->name}!",
+            'data'    => $order->fresh(['items.product', 'user', 'dispute', 'courier:id,name,phone,avatar']),
+        ]);
+    }
+
+    /**
+     * Webhook dari Backend Kurir saat kurir menyelesaikan pengantaran paket
+     */
+    public function courierCompletedWebhook(Request $request)
+    {
+        $secret = $this->courierWebhookSecret();
+        if ($request->input('webhook_secret') !== $secret && $request->header('X-Webhook-Secret') !== $secret) {
+            return response()->json(['success' => false, 'message' => 'Unauthorized'], 401);
+        }
+
+        $order = Order::with('items.product')->find($request->input('external_order_id'));
+        if (!$order) {
+            return response()->json(['success' => false, 'message' => 'Order tidak ditemukan'], 404);
+        }
+
+        $updatePayload = [
+            'status'        => 'selesai',
+            'delivery_note' => $request->input('delivery_note') ?: $request->input('notes') ?: 'Paket telah diantar oleh kurir.',
+            'received_at'   => now(),
+        ];
+
+        $rawProof = $request->input('proof_photo_url')
+            ?? $request->input('proof_photo')
+            ?? $request->input('delivery_proof')
+            ?? $request->input('proof_image')
+            ?? $request->input('photo_url')
+            ?? null;
+
+        if (!empty($rawProof)) {
+            $updatePayload['delivery_proof'] = $this->resolveDeliveryProofUrl((string) $rawProof);
+        }
+
+        $order->update($updatePayload);
+
+        $invoiceCode = 'INV-KK-' . str_pad($order->id, 4, '0', STR_PAD_LEFT);
+        AppNotification::send(
+            $order->user_id,
+            "Pesanan {$invoiceCode} Telah Tiba",
+            "Kurir telah menyelesaikan pengantaran pesanan {$invoiceCode}. Terima kasih telah berbelanja di KebunKita!",
+            'order',
+            '/my-orders'
+        );
+
+        $sellerIds = $order->items
+            ->map(fn($item) => $item->product?->farmer_id ?? $item->product?->user_id ?? null)
+            ->filter()
+            ->unique();
+
+        foreach ($sellerIds as $sellerId) {
+            AppNotification::send(
+                $sellerId,
+                "Pesanan {$invoiceCode} Selesai Diantar Kurir",
+                !empty($updatePayload['delivery_proof'])
+                    ? "Kurir telah menyelesaikan pengantaran {$invoiceCode} dan mengunggah foto bukti serah terima."
+                    : "Kurir telah menyelesaikan pengantaran pesanan {$invoiceCode}.",
+                'order',
+                '/incoming-orders'
+            );
+        }
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Status pesanan web diperbarui menjadi selesai dan bukti pengantaran tersimpan.',
         ]);
     }
 
@@ -664,10 +1176,10 @@ class OrderController extends Controller
         $order->status = $request->status;
 
         if ($request->hasFile('delivery_proof')) {
-            if ($order->delivery_proof && Storage::disk('public')->exists($order->delivery_proof)) {
-                Storage::disk('public')->delete($order->delivery_proof);
+            if ($order->delivery_proof && Storage::disk('s3')->exists($order->delivery_proof)) {
+                Storage::disk('s3')->delete($order->delivery_proof);
             }
-            $path = $request->file('delivery_proof')->store('delivery-proofs', 'public');
+            $path = $request->file('delivery_proof')->store('delivery-proofs', 's3');
             $order->delivery_proof = $path;
         }
 
@@ -761,7 +1273,7 @@ class OrderController extends Controller
 
     public function show($id)
     {
-        $order = Order::with(['items.product.shop', 'items.product.farmer.shop', 'user'])
+        $order = Order::with(['items.product.shop', 'items.product.farmer.shop', 'user', 'courier:id,name,phone,avatar'])
             ->where('id', $id)
             ->where('user_id', auth()->id())
             ->first();
@@ -813,13 +1325,13 @@ class OrderController extends Controller
         $userId = auth()->id();
 
         $orders = Order::where('user_id', $userId)
-            ->with(['items.product.shop', 'items.product.farmer.shop'])
+            ->with(['items.product.shop', 'items.product.farmer.shop', 'courier:id,name,phone,avatar'])
             ->orderBy('created_at', 'desc')
             ->get();
 
         return response()->json([
             'success' => true,
-            'data'    => $orders,
+            'data'    => $this->hydrateOrdersDeliveryProof($orders),
         ]);
     }
 

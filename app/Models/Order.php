@@ -11,6 +11,8 @@ class Order extends Model
 
     protected $fillable = [
         'user_id',
+        'courier_id',
+        'courier_assigned_at',
         'total_price',
         'status',
         'payment_method',
@@ -28,13 +30,14 @@ class Order extends Model
     ];
 
     protected $casts = [
-        'shipping_cost'     => 'integer',
-        'shipping_discount' => 'integer',
-        'promo_discount'    => 'integer',
-        'promo_percent'     => 'float',
-        'service_fee'       => 'integer',
-        'total_price'       => 'integer',
-        'received_at'       => 'datetime',
+        'courier_assigned_at' => 'datetime',
+        'shipping_cost'       => 'integer',
+        'shipping_discount'   => 'integer',
+        'promo_discount'      => 'integer',
+        'promo_percent'       => 'float',
+        'service_fee'         => 'integer',
+        'total_price'         => 'integer',
+        'received_at'         => 'datetime',
     ];
 
     // Relasi: Satu pesanan punya banyak item
@@ -47,6 +50,12 @@ class Order extends Model
     public function user()
     {
         return $this->belongsTo(User::class);
+    }
+
+    // Relasi: Kurir yang ditugaskan mengantar pesanan
+    public function courier()
+    {
+        return $this->belongsTo(User::class, 'courier_id');
     }
 
     public function dispute()

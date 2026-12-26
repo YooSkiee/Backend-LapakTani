@@ -9,15 +9,11 @@ use App\Models\Payout;
 use App\Models\Shop;
 use App\Models\ShopWarning;
 use App\Models\User;
-use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
 class PayoutController extends Controller
 {
-    /**
-     * Hitung rincian saldo & jadwal kelayakan penarikan toko
-     */
     private function calculateSellerWallet($sellerId, $shop = null)
     {
         $shopId = $shop?->id;
@@ -71,8 +67,7 @@ class PayoutController extends Controller
         $withdrawnPending  = (float) $payouts->where('status', 'pending')->sum('amount');
         $availableBalance  = max(0, $totalEarnedNet - $withdrawnApproved - $withdrawnPending);
 
-        // Cek jadwal penarikan 1x dalam 7 hari
-        $schedule = $this->checkWeeklyWithdrawSchedule($shop, $payouts);
+        $schedule = $this->checkWithdrawEligibility($shop, $payouts);
 
         return [
             'commission_rate'     => $commissionRate,
@@ -82,7 +77,7 @@ class PayoutController extends Controller
             'withdrawn_approved'  => round($withdrawnApproved, 2),
             'withdrawn_pending'   => round($withdrawnPending, 2),
             'available_balance'   => round($availableBalance, 2),
-            'min_withdraw'        => 100001, // Di atas Rp 100.000
+            'min_withdraw'        => 100001,
             'can_withdraw_now'    => $schedule['can_withdraw_now'],
             'next_withdraw_date'  => $schedule['next_withdraw_date'],
             'days_remaining'      => $schedule['days_remaining'],
@@ -91,12 +86,7 @@ class PayoutController extends Controller
         ];
     }
 
-    /**
-     * Validasi aturan penarikan sekali dalam seminggu (7 hari):
-     * - Penarikan pertama: minimal 7 hari setelah toko & rekening didaftarkan
-     * - Penarikan berikutnya: minimal 7 hari setelah pengajuan penarikan terakhir (pending/approved)
-     */
-    private function checkWeeklyWithdrawSchedule($shop, $payouts)
+    private function checkWithdrawEligibility($shop, $payouts)
     {
         if (!$shop || !$shop->bank_name || !$shop->account_number || !$shop->account_holder) {
             return [
@@ -107,45 +97,44 @@ class PayoutController extends Controller
             ];
         }
 
-        // Ambil pengajuan penarikan aktif/berhasil terakhir (yang ditolak tidak menghanguskan jatah minggu)
-        $lastValidPayout = $payouts->first(fn($p) => in_array($p->status, ['pending', 'approved']));
-
-        // Patokan waktu: jika sudah pernah tarik -> dari tanggal tarik terakhir; jika belum -> dari tanggal daftar toko/rekening
-        $anchorDate = $lastValidPayout
-            ? Carbon::parse($lastValidPayout->created_at)
-            : Carbon::parse($shop->updated_at ?? $shop->created_at);
-
-        $nextEligibleDate = $anchorDate->copy()->addDays(7);
-        $now = Carbon::now();
-
-        if ($now->lt($nextEligibleDate)) {
-            $daysLeft = max(1, (int) ceil($now->diffInHours($nextEligibleDate) / 24));
-            $formattedDate = $nextEligibleDate->locale('id')->translatedFormat('l, d M Y H:i');
-
-            $reason = $lastValidPayout
-                ? "Penarikan hanya dapat dilakukan 1 kali dalam seminggu. Jadwal penarikan berikutnya pada {$formattedDate}."
-                : "Akun toko & rekening baru terdaftar. Penarikan pertama dapat diajukan 7 hari setelah pendaftaran, mulai {$formattedDate}.";
-
+        if ($shop->status !== 'approved') {
             return [
                 'can_withdraw_now'   => false,
-                'next_withdraw_date' => $nextEligibleDate->toIso8601String(),
-                'days_remaining'     => $daysLeft,
-                'reason'             => $reason,
+                'next_withdraw_date' => null,
+                'days_remaining'     => null,
+                'reason'             => 'Toko Anda masih menunggu verifikasi Admin sebelum dapat melakukan penarikan dana.',
+            ];
+        }
+
+        $hasPendingPayout = $payouts->contains(fn($p) => $p->status === 'pending');
+        if ($hasPendingPayout) {
+            return [
+                'can_withdraw_now'   => false,
+                'next_withdraw_date' => null,
+                'days_remaining'     => null,
+                'reason'             => 'Anda masih memiliki pengajuan penarikan dana yang menunggu diproses Admin.',
             ];
         }
 
         return [
             'can_withdraw_now'   => true,
-            'next_withdraw_date' => $now->toIso8601String(),
+            'next_withdraw_date' => now()->toIso8601String(),
             'days_remaining'     => 0,
-            'reason'             => 'Jadwal penarikan mingguan sudah tersedia.',
+            'reason'             => 'Saldo siap ditarik ke rekening toko terdaftar.',
         ];
     }
 
-    // 1. Ambil Ringkasan Saldo, Jadwal Mingguan, Status Peringatan (SP), & Riwayat Penarikan
     public function index()
     {
         $user = auth()->user();
+
+        if ($user->role === 'admin') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Akun Admin tidak memiliki dompet penjual.'
+            ], 403);
+        }
+
         $sellerId = $user->id;
         $shop = Shop::where('user_id', $sellerId)->first();
 
@@ -168,7 +157,7 @@ class PayoutController extends Controller
             'shop'     => [
                 'id'               => $shop?->id,
                 'shop_name'        => $shop?->shop_name ?? $user->name,
-                'status'           => $shop?->status ?? 'approved',
+                'status'           => $shop?->status ?? 'pending',
                 'rejection_reason' => $shop?->rejection_reason ?? '',
                 'bank_name'        => $shop?->bank_name ?? '',
                 'account_number'   => $shop?->account_number ?? '',
@@ -183,42 +172,58 @@ class PayoutController extends Controller
         ]);
     }
 
-    // 2. Simpan / Perbarui Rekening Pencairan Penjual
     public function updateBankAccount(Request $request)
     {
+        $user = auth()->user();
+
+        if ($user->role === 'admin') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Akun Admin tidak dapat mengatur rekening toko.'
+            ], 403);
+        }
+
         $request->validate([
             'bank_name'      => 'required|string|max:100',
             'account_number' => 'required|string|max:50',
             'account_holder' => 'required|string|max:100',
         ]);
 
-        $user = auth()->user();
         $shop = Shop::firstOrCreate(
             ['user_id' => $user->id],
             [
-                'shop_name' => $user->name,
+                'shop_name' => $user->name . ' Store',
                 'address'   => $user->address ?? '-',
                 'phone'     => $user->phone ?? '-',
-                'status'    => 'approved',
+                'status'    => 'pending',
             ]
         );
 
         $shop->update([
-            'bank_name'      => trim($request->bank_name),
-            'account_number' => trim($request->account_number),
-            'account_holder' => trim($request->account_holder),
+            'bank_name'       => trim($request->bank_name),
+            'account_number'  => trim($request->account_number),
+            'account_holder'  => trim($request->account_holder),
+            'accept_transfer' => true,
         ]);
 
         return response()->json([
             'success' => true,
-            'message' => 'Rekening pencairan dana berhasil disimpan! Penarikan dapat dilakukan 7 hari setelah pendaftaran rekening.',
-            'data'    => $shop,
+            'message' => 'Rekening pencairan dana toko berhasil disimpan!',
+            'data'    => $shop->fresh(),
         ]);
     }
 
-    // 3. Ajukan Penarikan Saldo (Withdraw)
     public function requestPayout(Request $request)
     {
+        $user = auth()->user();
+
+        if ($user->role === 'admin') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Akun Admin tidak dapat mengajukan penarikan dana penjual.'
+            ], 403);
+        }
+
         $request->validate([
             'amount'         => 'required|numeric|gt:100000',
             'bank_name'      => 'nullable|string|max:100',
@@ -228,7 +233,6 @@ class PayoutController extends Controller
             'amount.gt' => 'Minimal jumlah penarikan dana adalah di atas Rp 100.000.',
         ]);
 
-        $user = auth()->user();
         $sellerId = $user->id;
         $shop = Shop::where('user_id', $sellerId)->first();
 
@@ -239,7 +243,13 @@ class PayoutController extends Controller
             ], 422);
         }
 
-        // Cek apakah toko sedang diblokir aktif
+        if ($shop->status !== 'approved') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Toko Anda belum diverifikasi Admin sehingga belum dapat mengajukan penarikan dana.'
+            ], 403);
+        }
+
         $hasActiveBlock = ShopWarning::where('shop_id', $shop->id)
             ->where('level', 'blocked')
             ->where('is_resolved', false)
@@ -263,9 +273,7 @@ class PayoutController extends Controller
             ], 422);
         }
 
-        // Jika seller baru pertama kali mengisi rekening lewat modal ini, simpan & kunci masa tunggu 7 hari
-        $isFirstTimeBankSetup = empty($shop->bank_name) || empty($shop->account_number);
-        if ($isFirstTimeBankSetup) {
+        if (empty($shop->bank_name) || empty($shop->account_number)) {
             $shop->update([
                 'bank_name'      => $bankName,
                 'account_number' => $accountNumber,
@@ -276,7 +284,6 @@ class PayoutController extends Controller
 
         $wallet = $this->calculateSellerWallet($sellerId, $shop);
 
-        // Validasi aturan 1x dalam 7 hari (setelah daftar toko/rekening atau penarikan terakhir)
         if (!$wallet['can_withdraw_now']) {
             return response()->json([
                 'success' => false,
@@ -310,7 +317,6 @@ class PayoutController extends Controller
             'status'         => 'pending',
         ]);
 
-        // Kirim notifikasi ke seluruh akun Admin
         $admins = User::where('role', 'admin')->pluck('id');
         foreach ($admins as $adminId) {
             AppNotification::send(
